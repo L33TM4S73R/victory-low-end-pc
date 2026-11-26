@@ -1,0 +1,441 @@
+diff --git a/README.md b/README.md
+index 895750c..139e4e6 100644
+--- a/README.md
++++ b/README.md
+@@ -131,8 +131,9 @@ the Rust toolchain pinned by cool_fox with the `x86_64-pc-windows-msvc` target,
+    ```
+    The run is sandboxed (no network, read-only system except `WORK_DIR` and
+    the prefix). The log goes to `WORK_DIR/logs/`; at the end the script prints
+-   the median of the last 40 frame statistics lines. The first run translates
+-   every shader and is much slower; measure on later runs.
++   the median of the last 40 frame statistics lines. The first launch warms
++   the shader cache inside the sandbox. See [Shader warmup](#shader-warmup)
++   for controls and measure frame times on a later run.
+ 
+ ## How to reproduce on Windows
+ 
+@@ -229,11 +230,11 @@ The script clears leftover `VICTORY_*` variables, applies the settings, and
+ prints `victory-gtx1660: settings in effect:` with every value. Check this
+ list before comparing frame rates.
+ 
+-### Step 4 — Expect the first run to be slow
++### Step 4 — Let the first launch warm the cache
+ 
+-The first run translates every shader and compiles pipelines: expect several
+-slow minutes and stutter. **Judge the speed on the second run or later**,
+-when caches are warm. The fork keeps its caches under
++The launcher warms the shader cache before the game starts. See
++[Shader warmup](#shader-warmup) for controls and cache behavior. **Judge the
++speed on the second run or later**, when caches are warm. The fork keeps its caches under
+ `%LOCALAPPDATA%\victory\cache` unless `VICTORY_CACHE_DIR` is set (see
+ `victory.example.toml` in the fork).
+ 
+@@ -318,6 +319,19 @@ If something goes wrong, compare with the fork's own launcher
+ (`Play-VIctory.cmd` in cool_fox) to tell a problem of these patches from one
+ of the fork.
+ 
++## Shader warmup
++
++On both platforms the launcher translates the title's `shaders.rpf` and builds
++compute pipelines before the game starts. The first pass can take several
++minutes. Later launches reuse the warmup stamp in the configured shader cache.
++The game still builds graphics pipelines as it runs. If the archive is absent
++or warmup fails, the launcher continues into the game.
++
++Use `-WarmShaders` to force the pass or `-SkipWarm` to bypass it on Windows.
++On Linux use `WARM_SHADERS=1` or `SKIP_WARM=1` respectively. The warmup runs
++inside the existing sandbox and counts toward the time limit passed to
++`scripts/run.sh`. Rebuild `victory.exe` before using the updated launchers.
++
+ ## Credits
+ 
+ - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its
+diff --git a/cool_fox/apps/victory/src/main.rs b/cool_fox/apps/victory/src/main.rs
+index 659a65b..f49c04e 100644
+--- a/cool_fox/apps/victory/src/main.rs
++++ b/cool_fox/apps/victory/src/main.rs
+@@ -12,6 +12,8 @@ mod shader;
+ mod translate;
+ #[cfg(windows)]
+ mod warm;
++#[cfg(windows)]
++mod shader_warmup;
+ 
+ use std::path::PathBuf;
+ 
+@@ -104,6 +106,9 @@ enum Command {
+         /// Worker threads (default: every logical core).
+         #[arg(long)]
+         jobs: Option<usize>,
++        /// Also compile compute pipelines into the host cache.
++        #[arg(long)]
++        compute_pipelines: bool,
+     },
+     /// Make the host pipelines of every pipeline the title ever created
+     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
+@@ -139,6 +144,9 @@ enum Command {
+         /// Actually start the title. Without it, stop after binding.
+         #[arg(long)]
+         execute: bool,
++        /// Translate the shader archive and build compute pipelines before launch.
++        #[arg(long, value_enum, requires = "execute")]
++        shader_warmup: Option<ShaderWarmup>,
+         /// The console model the title sees (device type, memory).
+         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+         console: Console,
+@@ -155,6 +163,12 @@ enum Command {
+     Config,
+ }
+ 
++#[derive(Clone, Copy, ValueEnum)]
++enum ShaderWarmup {
++    Auto,
++    Force,
++}
++
+ #[derive(Clone, Copy, ValueEnum)]
+ enum Unimplemented {
+     Trap,
+@@ -213,7 +227,9 @@ fn main() -> Result<()> {
+             }
+             translate::run(paths, validate, pipelines, list, jobs)
+         }
+-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
++        Command::Shaders { paths, jobs, compute_pipelines } => {
++            translate::precompile(paths, jobs, compute_pipelines)
++        }
+         #[cfg(windows)]
+         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+         Command::Run {
+@@ -223,9 +239,10 @@ fn main() -> Result<()> {
+             execute,
+             console,
+             title_args,
++            shader_warmup,
+         } => {
+             victory_hle::runtime::set_title_args(title_args);
+-            run::run(&exe, unimplemented, strict, execute, console)
++            run::run(&exe, unimplemented, strict, execute, console, shader_warmup)
+         }
+         #[cfg(all(windows, feature = "diagnostics"))]
+         Command::Replay(options) => replay::run(options),
+diff --git a/cool_fox/apps/victory/src/run.rs b/cool_fox/apps/victory/src/run.rs
+index 6706904..07b0c9e 100644
+--- a/cool_fox/apps/victory/src/run.rs
++++ b/cool_fox/apps/victory/src/run.rs
+@@ -2,7 +2,7 @@ use std::path::Path;
+ 
+ use anyhow::{Context, Result};
+ 
+-use crate::{Console, Unimplemented};
++use crate::{Console, ShaderWarmup, Unimplemented};
+ 
+ #[cfg(any(windows, test))]
+ const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
+@@ -42,6 +42,7 @@ pub fn run(
+     strict: bool,
+     execute: bool,
+     console: Console,
++    shader_warmup: Option<ShaderWarmup>,
+ ) -> Result<()> {
+     use std::sync::Arc;
+     use victory_hle::{HleResolver, HostPolicy};
+@@ -53,6 +54,11 @@ pub fn run(
+     // A title that relaunched itself: the old process must be gone first.
+     victory_hle::modules::lifecycle::wait_for_previous();
+     let cfg = victory_core::Config::load()?;
++    if let Some(mode) = shader_warmup
++        && let Err(err) = crate::shader_warmup::run(&cfg, exe, mode)
++    {
++        eprintln!("Shader warmup failed; continuing with launch: {err:#}");
++    }
+     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+     let prepared = victory_loader::prepare(&original)?;
+     let hash = prepared.original_hash.to_hex();
+@@ -529,6 +535,13 @@ mod cpu_check_tests {
+ }
+ 
+ #[cfg(not(windows))]
+-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
++pub fn run(
++    _: &Path,
++    _: Unimplemented,
++    _: bool,
++    _: bool,
++    _: Console,
++    _: Option<ShaderWarmup>,
++) -> Result<()> {
+     anyhow::bail!("running titles requires Windows")
+ }
+diff --git a/cool_fox/apps/victory/src/shader_warmup.rs b/cool_fox/apps/victory/src/shader_warmup.rs
+new file mode 100644
+index 0000000..5095613
+--- /dev/null
++++ b/cool_fox/apps/victory/src/shader_warmup.rs
+@@ -0,0 +1,53 @@
++use std::path::Path;
++use std::process::Command;
++
++use anyhow::{Context, Result, ensure};
++
++use crate::ShaderWarmup;
++
++pub(crate) fn run(cfg: &victory_core::Config, title: &Path, mode: ShaderWarmup) -> Result<()> {
++    let title_dir = title.parent().unwrap_or(Path::new("."));
++    let archive = title_dir.join("shaders.rpf");
++    if !archive.is_file() {
++        eprintln!("Shader warmup skipped: {} is missing", archive.display());
++        return Ok(());
++    }
++
++    let exe = std::env::current_exe()?;
++    let mut key = blake3::Hasher::new();
++    for path in [&archive, &exe] {
++        let info = path.metadata()?;
++        key.update(path.as_os_str().as_encoded_bytes());
++        key.update(&info.len().to_le_bytes());
++        let modified = info.modified()?.duration_since(std::time::UNIX_EPOCH)?;
++        key.update(&modified.as_nanos().to_le_bytes());
++    }
++    let mut settings: Vec<_> = std::env::vars_os()
++        .filter(|(name, _)| name.as_encoded_bytes().starts_with(b"VICTORY_"))
++        .collect();
++    settings.sort_unstable();
++    for (name, value) in settings {
++        key.update(name.as_encoded_bytes());
++        key.update(b"=");
++        key.update(value.as_encoded_bytes());
++        key.update(b"\0");
++    }
++    let stamp = cfg
++        .cache_subdir("shaders")?
++        .join(format!(".warmed-low-end-{}", key.finalize()));
++    if matches!(mode, ShaderWarmup::Auto) && stamp.is_file() {
++        return Ok(());
++    }
++
++    println!("Warming shaders and compute pipelines from {}", archive.display());
++    // Use a child so its host device and pipeline caches are released before the title starts.
++    let status = Command::new(exe)
++        .arg("shaders")
++        .arg("--compute-pipelines")
++        .arg(archive)
++        .status()
++        .context("running the offline shader compiler")?;
++    ensure!(status.success(), "offline shader compiler exited with {status}");
++    std::fs::write(stamp, [])?;
++    Ok(())
++}
+diff --git a/cool_fox/apps/victory/src/translate.rs b/cool_fox/apps/victory/src/translate.rs
+index b84ee5a..4e5e9d2 100644
+--- a/cool_fox/apps/victory/src/translate.rs
++++ b/cool_fox/apps/victory/src/translate.rs
+@@ -394,7 +394,11 @@ pub fn run(
+ }
+ 
+ /// Every shader found into the cache runs translate from.
+-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
++pub fn precompile(
++    paths: Vec<PathBuf>,
++    jobs: Option<usize>,
++    compute_pipelines: bool,
++) -> Result<()> {
+     let cfg = victory_core::Config::load()?;
+     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+     let paths = crate::default_paths(paths)?;
+@@ -403,6 +407,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+     let started = std::time::Instant::now();
+     let seen = Mutex::new(HashSet::new());
+     let done = AtomicUsize::new(0);
++    let compute_done = AtomicUsize::new(0);
+     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+     for root in &paths {
+         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+@@ -419,12 +424,31 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+                     s.spawn(|| {
+                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                             let Some(bytes) = job.bytes() else { continue };
+-                            let hash = blake3::hash(&bytes);
++                            // Raw sources include the rest of the archive. Cache only the
++                            // container, with the same length the title passes at runtime.
++                            let Some(size) = bytes
++                                .get(0x18..0x1c)
++                                .and_then(|n| n.try_into().ok())
++                                .map(u32::from_le_bytes)
++                            else {
++                                continue;
++                            };
++                            let Some(bytes) = bytes.get(..size as usize).filter(|b| b.len() >= 0x20)
++                            else {
++                                continue;
++                            };
++                            let hash = blake3::hash(bytes);
+                             if !lock(&seen).insert(hash) {
+                                 continue;
+                             }
+-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
++                            match victory_hle::modules::d3d12x::precompile(bytes) {
+                                 Ok(_) => {
++                                    if compute_pipelines
++                                        && is_compute_shader(bytes)
++                                        && victory_hle::modules::d3d12x::warm_compute(bytes)
++                                    {
++                                        compute_done.fetch_add(1, Ordering::Relaxed);
++                                    }
+                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                     if n.is_multiple_of(1000) {
+                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+@@ -448,12 +472,28 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+         failed.values().map(|f| f.0).sum::<usize>(),
+         started.elapsed().as_secs_f64()
+     );
++    if compute_pipelines {
++        victory_hle::modules::d3d12x::save_pipeline_cache();
++        println!("{} compute pipelines ready", compute_done.load(Ordering::Relaxed));
++        anyhow::ensure!(done.load(Ordering::Relaxed) > 0, "no shaders cached");
++    }
+     for (why, (n, hash)) in failed {
+         println!("  {n:>5}  {why}  (e.g. {hash})");
+     }
+     Ok(())
+ }
+ 
++fn is_compute_shader(bytes: &[u8]) -> bool {
++    let Ok(container) = Container::parse(bytes) else {
++        return false;
++    };
++    container
++        .part(FourCC::DXIL)
++        .or_else(|| container.part(FourCC::ACCC))
++        .and_then(|part| native_programs(part.data).ok())
++        .is_some_and(|programs| programs.iter().any(|program| program.stage == HwStage::Cs))
++}
++
+ fn translate(
+     source: &Source,
+     path: &Path,
+diff --git a/cool_fox/crates/victory-gpu/src/pipeline.rs b/cool_fox/crates/victory-gpu/src/pipeline.rs
+index aedc396..ca02376 100644
+--- a/cool_fox/crates/victory-gpu/src/pipeline.rs
++++ b/cool_fox/crates/victory-gpu/src/pipeline.rs
+@@ -123,6 +123,19 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+         .clone()
+ }
+ 
++/// Builds a compute pipeline for the disk cache without interning its shader.
++#[cfg(windows)]
++pub fn warm_compute(container: &[u8]) -> bool {
++    let shader = Arc::new(Shader {
++        stage: "compute",
++        hash: blake3::hash(container).to_hex()[..16].to_owned(),
++        container: container.to_vec(),
++        ambient: crate::ambient::role(container),
++        translated: OnceLock::new(),
++    });
++    make::warm_compute(shader)
++}
++
+ /// A translated shader and the console resources its code reads.
+ #[cfg(windows)]
+ pub(crate) struct Translated {
+diff --git a/cool_fox/crates/victory-gpu/src/pipeline/make.rs b/cool_fox/crates/victory-gpu/src/pipeline/make.rs
+index 5c61fc5..fb2d786 100644
+--- a/cool_fox/crates/victory-gpu/src/pipeline/make.rs
++++ b/cool_fox/crates/victory-gpu/src/pipeline/make.rs
+@@ -246,6 +246,12 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
+     p.made.get().is_some_and(|made| made.is_some())
+ }
+ 
++/// Compile an archive shader without recording it as a pipeline used by the title.
++pub(super) fn warm_compute(shader: Arc<Shader>) -> bool {
++    let shaders = [shader];
++    left_out(&shaders).is_none() && HostPipeline::new(&shaders, None).is_some()
++}
++
+ /// At the title's creation of a pipeline: starts it at once if an earlier
+ /// run drew with it (during loading, so the world's first frames find it),
+ /// or if it is a confirmed opening-scene / bake producer.
+diff --git a/cool_fox/crates/victory-hle/src/modules/d3d12x.rs b/cool_fox/crates/victory-hle/src/modules/d3d12x.rs
+index a5de7c4..1c73f1e 100644
+--- a/cool_fox/crates/victory-hle/src/modules/d3d12x.rs
++++ b/cool_fox/crates/victory-hle/src/modules/d3d12x.rs
+@@ -65,6 +65,25 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
+     }
+ }
+ 
++/// Builds the host pipeline for a previously translated compute shader.
++pub fn warm_compute(container: &[u8]) -> bool {
++    #[cfg(windows)]
++    {
++        victory_gpu::pipeline::warm_compute(container)
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = container;
++        false
++    }
++}
++
++/// Flushes pipelines made during offline warmup.
++pub fn save_pipeline_cache() {
++    #[cfg(windows)]
++    victory_gpu::pipeline::save_pipeline_cache();
++}
++
+ /// Keeps the host's translations of the title's shaders in `dir` (a
+ /// folder of the cache) across runs, and its compiled pipelines beside it
+ /// (`pipelines`).
+diff --git a/scripts/run.ps1 b/scripts/run.ps1
+index 10f680b..6de460c 100644
+--- a/scripts/run.ps1
++++ b/scripts/run.ps1
+@@ -12,7 +12,9 @@ param(
+     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
+     [ValidateRange(0, 3)][int]$MipDrop = 3,
+     [string]$Log = 'info',
+-    [switch]$KeepEnv
++    [switch]$KeepEnv,
++    [switch]$WarmShaders,
++    [switch]$SkipWarm
+ )
+ $settings = [ordered]@{
+     # Memory placement: mid-range defaults matching scripts/settings.env
+@@ -79,5 +81,10 @@ if ($differ.Count -gt 0) {
+ $Exe = (Resolve-Path $Exe).Path
+ $Game = (Resolve-Path $Game).Path
+ Push-Location (Split-Path $Exe)
+-try { & $Exe run $Game --execute --console $Console } finally { Pop-Location }
++$warmArgs = @()
++if (-not $SkipWarm) {
++    $mode = if ($WarmShaders) { 'force' } else { 'auto' }
++    $warmArgs = @('--shader-warmup', $mode)
++}
++try { & $Exe run $Game --execute --console $Console @warmArgs } finally { Pop-Location }
+ exit $LASTEXITCODE
+diff --git a/scripts/run.sh b/scripts/run.sh
+index 181d542..1240d65 100755
+--- a/scripts/run.sh
++++ b/scripts/run.sh
+@@ -39,6 +39,13 @@ pass=()
+ for v in $(compgen -e | grep '^VICTORY_' | grep -v '^VICTORY_EXE$'); do pass+=(--setenv "$v" "${!v}"); done
+ 
+ [ "${DPMS:-0}" = 1 ] && { "$here/dpms.sh" off; sleep 5; }
++warm_args=()
++if [ "${SKIP_WARM:-0}" != 1 ]; then
++  mode=auto
++  [ "${WARM_SHADERS:-0}" = 1 ] && mode=force
++  warm_args=(--shader-warmup "$mode")
++fi
++
+ echo "run.sh: log in $log"
+ systemd-run --user --scope -q -p MemoryMax="${MEMMAX:-40G}" -p MemorySwapMax=0 \
+   bwrap --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp \
+@@ -55,7 +62,7 @@ systemd-run --user --scope -q -p MemoryMax="${MEMMAX:-40G}" -p MemorySwapMax=0 \
+     --setenv VICTORY_DATA_DIR "$(win "$WORK_DIR/data")" --setenv VICTORY_CACHE_DIR "$(win "$WORK_DIR/cache")" \
+     --chdir "$WORK_DIR" \
+     timeout -k 10 "$secs" "$PROTON_DIR/bin/wine" "$VICTORY_EXE" run "$(win "$GAME_EXE")" \
+-      --execute --console "${CONSOLE:-series-s}" >"$log" 2>&1
++      --execute --console "${CONSOLE:-series-s}" "${warm_args[@]}" >"$log" 2>&1
+ rc=$?
+ [ "${DPMS:-0}" = 1 ] && "$here/dpms.sh" on
+ echo "run.sh: exit code $rc"
